@@ -11,19 +11,20 @@ Parameters are received as command-line arguments (``--key value``).
 """
 
 import argparse
+import base64
 import json
 import logging
 import sys
 import time
 import re
+from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, cast
 
 from databricks.sdk import WorkspaceClient
-from pyspark.sql import Column, DataFrame, SparkSession
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
-from pyspark.sql.types import ArrayType, DataType, MapType, StructType
 
 from dqx_task_runner.evaluated_rows import (
     EVALUATED_ROWS_METRIC,
@@ -31,6 +32,8 @@ from dqx_task_runner.evaluated_rows import (
     prepare_evaluated_rows,
     with_separate_evaluated_rows,
 )
+from dqx_task_runner.row_scope import TimeWindow, apply_time_window, plan_time_window
+from dqx_task_runner.row_serialization import row_data_variant, sample_rows
 
 logger = logging.getLogger("dqx_task_runner")
 
@@ -181,60 +184,13 @@ def _validate_run_id(run_id: str) -> str:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
-def _jsonable(c: Column, t: DataType) -> Column:
-    """Convert *c* of type *t* into a value that *to_json* can serialise; used for sample and quarantine rows.
-
-    GEOMETRY and GEOGRAPHY values become hex-encoded EWKB / WKB and TIME values become strings. Arrays,
-    maps and structs are converted element by element, so nested values are covered too. Everything else
-    is left to *to_json*, which already formats dates, timestamps and decimals.
-    """
-    if t.typeName() == "geometry":
-        return F.hex(F.call_function("st_asewkb", c))
-    if t.typeName() == "geography":
-        return F.hex(F.call_function("st_asbinary", c))
-    if t.typeName() == "time":
-        return c.cast("string")
-    if isinstance(t, ArrayType):
-        return F.transform(c, lambda x: _jsonable(x, t.elementType))
-    if isinstance(t, MapType):
-        return F.transform_values(c, lambda _, v: _jsonable(v, t.valueType))
-    if isinstance(t, StructType):
-        return F.when(c.isNotNull(), F.struct(*[_jsonable(c[f.name], f.dataType).alias(f.name) for f in t.fields]))
-    return c
-
-
-def _row_struct(df: DataFrame, columns: list[str]) -> Column:
-    """Build a struct of the top-level *columns* of *df*, converting each value with *_jsonable*.
-
-    Column names are quoted, so names containing dots or backticks resolve as one top-level column.
-    """
-    from databricks.labs.dqx.utils import quote_column_name
-
-    return F.struct(
-        *[
-            _jsonable(F.col(quote_column_name(f.name)), f.dataType).alias(f.name)
-            for f in df.schema.fields
-            if f.name in columns
-        ]
-    )
-
-
-def _row_json(df: DataFrame) -> Column:
-    """Serialise each row of *df* to a JSON object in Spark, keeping null fields."""
-    return F.to_json(_row_struct(df, df.schema.fieldNames()), {"ignoreNullFields": "false"})
-
-
-def _sample_rows(df: DataFrame, limit: int = 10) -> list[dict[str, Any]]:
-    """Collect up to *limit* rows of *df* as JSON-ready dicts.
-
-    The JSON is built in Spark rather than by converting collected Python objects, so column types the
-    Python *json* module cannot handle (GEOMETRY, GEOGRAPHY, BINARY, ...) do not fail the run.
-    """
-    return [json.loads(r[0]) for r in df.limit(limit).select(_row_json(df)).collect()]
-
-
 class DateTimeEncoder(json.JSONEncoder):
-    """Custom JSON encoder that handles datetime objects."""
+    """JSON encoder for Spark-collected values the stdlib *json* module cannot serialise.
+
+    Dates, timestamps and decimals are converted for any Python-side dump (metrics, sample
+    payloads). Bytes-like values (Spark BINARY / *bytearray*) become base64 strings, matching
+    the Spark-side *base64()* conversion used for quarantine *row_data*.
+    """
 
     def default(self, o: Any) -> Any:
         if isinstance(o, datetime):
@@ -243,11 +199,13 @@ class DateTimeEncoder(json.JSONEncoder):
             return o.isoformat()
         if isinstance(o, Decimal):
             return float(o)
+        if isinstance(o, (bytes, bytearray, memoryview)):
+            return base64.b64encode(bytes(o)).decode("ascii")
         return super().default(o)
 
 
 def _json_dumps(obj: Any) -> str:
-    """Serialize object to JSON, handling datetime objects."""
+    """Serialize object to JSON, including datetime, Decimal, and bytes-like values."""
     return json.dumps(obj, cls=DateTimeEncoder)
 
 
@@ -473,6 +431,65 @@ def _read_view_with_retry(
     raise RuntimeError(f"View {view_fqn} not accessible after {max_retries} attempts")
 
 
+def _apply_sample_scope(
+    df: DataFrame,
+    sample_size: int,
+    sample_interval_minutes: int | None,
+    sample_interval_timezone: str | None = None,
+    sample_interval_columns: Sequence[str] | None = None,
+    sample_interval_selected_column: str | None = None,
+) -> tuple[DataFrame, TimeWindow | None]:
+    """Apply the configured Row Scope: a plain LIMIT, or a time window ("latest N").
+
+    Returns the scoped DataFrame and the window applied (None when none was).
+    The window is only planned when ``sample_interval_minutes`` is set —
+    detecting and sorting by a time column isn't free. See :mod:`row_scope`
+    for how each kind of time column is read. ``sample_interval_columns``
+    overrides the default candidate names (``None`` = defaults, ``[]`` = any
+    date/time-typed column); ``sample_interval_selected_column`` pins one.
+    """
+    window = plan_time_window(
+        df,
+        sample_interval_minutes,
+        sample_interval_timezone,
+        sample_interval_columns,
+        sample_interval_selected_column,
+    )
+    if window is None:
+        return (df.limit(sample_size) if sample_size else df), None
+    return apply_time_window(df, window, sample_size), window
+
+
+def _warn_if_window_empty(window: TimeWindow | None, total_rows: int, source_table_fqn: str) -> None:
+    """Log when an applied time window matched no rows: the run then validated nothing.
+
+    Not logged when no window was applied (no time column found): that run took
+    an unordered sample instead, which :func:`plan_time_window` already logs.
+    """
+    if window is not None and total_rows == 0:
+        logger.warning(
+            "Row Scope window of the last %s minutes by '%s' matched no rows on %s — this run validated no data",
+            window.minutes,
+            window.column,
+            source_table_fqn,
+        )
+
+
+def _warn_if_window_skipped(sample_interval_minutes: int | None, source_table_fqn: str) -> None:
+    """Log that a cross-table SQL check runs on its whole result even when the run has a time window.
+
+    Its query reads whatever tables it names, not this table's rows, so there
+    is no time column to restrict.
+    """
+    if sample_interval_minutes:
+        logger.warning(
+            "Row Scope window of the last %s minutes doesn't apply to the cross-table SQL check on %s — "
+            "it checks its whole query result",
+            sample_interval_minutes,
+            source_table_fqn,
+        )
+
+
 def _run_profile(
     spark: SparkSession,
     ws: WorkspaceClient,
@@ -587,6 +604,10 @@ def _run_dryrun(
     """
     checks = config.get("checks", [])
     sample_size = config.get("sample_size", 1000)
+    sample_interval_minutes = config.get("sample_interval_minutes")
+    sample_interval_timezone = config.get("sample_interval_timezone")
+    sample_interval_columns = config.get("sample_interval_columns")
+    sample_interval_selected_column = config.get("sample_interval_selected_column")
     source_table_fqn = config.get("source_table_fqn", "")
     custom_metrics = _validate_custom_metrics(config.get("custom_metrics") or [])
     # ``run_type`` distinguishes Manual (``dryrun``) from Scheduled
@@ -600,6 +621,7 @@ def _run_dryrun(
     start = time.time()
 
     if config.get("is_sql_check"):
+        _warn_if_window_skipped(sample_interval_minutes, source_table_fqn)
         _run_dryrun_sql_check(
             spark,
             view_fqn,
@@ -612,7 +634,6 @@ def _run_dryrun(
             result_catalog,
             result_schema,
             run_type=run_type,
-            custom_metrics=custom_metrics,
             job_run_id=job_run_id,
         )
         return
@@ -622,11 +643,15 @@ def _run_dryrun(
 
     fingerprint = _compute_fingerprint(checks)
 
-    # ``sample_size = 0`` is the UI convention for "All rows" — skip
-    # ``.limit`` for it (passing 0 would short-circuit to an empty DataFrame).
     df = _read_view_with_retry(spark, view_fqn)
-    if sample_size:
-        df = df.limit(sample_size)
+    df, window = _apply_sample_scope(
+        df,
+        sample_size,
+        sample_interval_minutes,
+        sample_interval_timezone,
+        sample_interval_columns,
+        sample_interval_selected_column,
+    )
 
     # Fails the run when a filter can't be counted (no silent fallback to the table row count).
     evaluated_rows = prepare_evaluated_rows(df, checks)
@@ -665,6 +690,7 @@ def _run_dryrun(
     error_rows = int(observed.get("error_row_count", 0) or 0)
     warning_rows = int(observed.get("warning_row_count", 0) or 0)
     error_summary = _check_metrics_to_error_summary(observed.get("check_metrics"))
+    _warn_if_window_empty(window, total_rows, source_table_fqn)
     if run_type != "preview":
         # Runs after the snapshot (its own action can't touch it) and returns a merged copy.
         # Previews persist no metrics, so they skip the extra aggregate.
@@ -672,7 +698,7 @@ def _run_dryrun(
 
     sample_invalid: list[dict[str, Any]] = []
     if invalid_rows > 0:
-        sample_invalid = _sample_rows(invalid_df)
+        sample_invalid = sample_rows(invalid_df)
 
     result_row = spark.createDataFrame(
         [
@@ -749,9 +775,6 @@ def _run_dryrun_sql_check(
     result_catalog: str,
     result_schema: str,
     run_type: str = "dryrun",
-    custom_metrics: (
-        list[str] | None
-    ) = None,  # noqa: ARG001 — accepted for API symmetry; SQL checks bypass the observer.
     job_run_id: int | None = None,
 ) -> None:
     """Run a cross-table SQL check dry run.
@@ -788,7 +811,7 @@ def _run_dryrun_sql_check(
 
     sample_invalid: list[dict[str, Any]] = []
     if invalid_rows > 0:
-        sample_rows = _sample_rows(violation_df)
+        violation_samples = sample_rows(violation_df)
         # Stamp a synthesised ``_errors`` payload that matches DQX's
         # ``dq_result_item_schema`` (list of ``{name, message, ...}``
         # structs) so the per-row Errors column renders the violation
@@ -796,7 +819,7 @@ def _run_dryrun_sql_check(
         # because the run was a preview (no quarantine written) or
         # because the caller lacks the role to read ``dq_quarantine_records``.
         err_payload = [{"name": str(check_name), "message": "SQL check violation"}]
-        sample_invalid = [{**row, "_errors": err_payload} for row in sample_rows]
+        sample_invalid = [{**row, "_errors": err_payload} for row in violation_samples]
 
     # SQL checks treat every violation as an error (no warning concept), so
     # ``error_rows == invalid_rows`` and ``warning_rows == 0``.
@@ -904,7 +927,7 @@ def _write_quarantine_records(
     schema. We materialise them via ``parse_json(to_json(...))`` so the
     row payload becomes a typed JSON value (queryable with
     ``variant_get``) rather than an opaque STRING. Row values are converted
-    with ``_jsonable``, as in the sample payload.
+    with ``row_data_variant``, as in the sample payload.
     """
     invalid_count = invalid_df.count()
     if invalid_count == 0:
@@ -926,7 +949,7 @@ def _write_quarantine_records(
         .withColumn("run_id", F.lit(run_id))
         .withColumn("source_table_fqn", F.lit(source_table_fqn))
         .withColumn("requesting_user", F.lit(requesting_user))
-        .withColumn("row_data", F.parse_json(F.to_json(_row_struct(invalid_df, data_cols))))
+        .withColumn("row_data", row_data_variant(invalid_df, data_cols))
         .withColumn("errors", F.parse_json(F.to_json(F.col("_errors"))))
         .withColumn("warnings", warnings_expr)
         .withColumn("created_at", F.current_timestamp())
@@ -994,9 +1017,7 @@ def _write_sql_quarantine_records(
     # ``row_data``/``errors`` are VARIANT — wrap with parse_json so the
     # values land as typed JSON rather than opaque strings.
     data_cols = [c for c in capped_df.columns if c not in ("_warnings", "_errors", "_rule_name")]
-    row_data_expr = (
-        F.parse_json(F.to_json(_row_struct(capped_df, data_cols))) if data_cols else F.parse_json(F.lit("{}"))
-    )
+    row_data_expr = row_data_variant(capped_df, data_cols) if data_cols else F.parse_json(F.lit("{}"))
     # List of one struct, matching DQX's ``dq_result_item_schema`` so the
     # frontend's ``row.errors.map(formatError)`` and the Pydantic
     # ``QuarantineRecordOut.errors: list[Any]`` both work without
@@ -1225,12 +1246,22 @@ def _run_scheduled(
     a Spark-local temp view is created here.
     """
     checks = config.get("checks", [])
+    sample_interval_minutes = config.get("sample_interval_minutes")
+    # Scheduled runs validate the whole table unless the schedule opted into
+    # a time-windowed Row Scope. A stored ``sample_size`` alone was ignored
+    # here historically, so honoring it would silently cut coverage on
+    # existing schedules.
+    sample_size = int(config.get("sample_size") or 0) if sample_interval_minutes else 0
+    sample_interval_timezone = config.get("sample_interval_timezone")
+    sample_interval_columns = config.get("sample_interval_columns")
+    sample_interval_selected_column = config.get("sample_interval_selected_column")
     source_table_fqn = config.get("source_table_fqn", "")
     custom_metrics = _validate_custom_metrics(config.get("custom_metrics") or [])
 
     start = time.time()
 
     if config.get("is_sql_check"):
+        _warn_if_window_skipped(sample_interval_minutes, source_table_fqn)
         sql_query = config.get("sql_query")
         if sql_query:
             from databricks.labs.dqx.utils import is_sql_query_safe
@@ -1257,7 +1288,6 @@ def _run_scheduled(
             result_catalog,
             result_schema,
             run_type="scheduled",
-            custom_metrics=custom_metrics,
             job_run_id=job_run_id,
         )
         return
@@ -1267,6 +1297,14 @@ def _run_scheduled(
 
     fingerprint = _compute_fingerprint(checks)
     df = _read_view_with_retry(spark, view_fqn)
+    df, window = _apply_sample_scope(
+        df,
+        sample_size,
+        sample_interval_minutes,
+        sample_interval_timezone,
+        sample_interval_columns,
+        sample_interval_selected_column,
+    )
     # Fails the run when a filter can't be counted (no silent fallback to the table row count).
     evaluated_rows = prepare_evaluated_rows(df, checks)
     observer = DQMetricsObserver(
@@ -1295,6 +1333,7 @@ def _run_scheduled(
     error_rows = int(observed.get("error_row_count", 0) or 0)
     warning_rows = int(observed.get("warning_row_count", 0) or 0)
     error_summary = _check_metrics_to_error_summary(observed.get("check_metrics"))
+    _warn_if_window_empty(window, total_rows, source_table_fqn)
     # Runs after the snapshot (its own action can't touch it) and returns a merged copy.
     observed = with_separate_evaluated_rows(df, evaluated_rows, observed)
 
